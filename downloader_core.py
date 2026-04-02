@@ -12,6 +12,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from requests.cookies import RequestsCookieJar
 
 DEFAULT_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -48,6 +49,7 @@ class DownloadOptions:
     headers_raw: str | None = None
     headers_file: str | None = None
     rar_path: str | None = None
+    session: requests.Session | None = None
 
 
 @dataclass
@@ -55,6 +57,14 @@ class DownloadResult:
     output_rar: Path
     downloaded_pdfs: int
     links_file: Path
+
+
+@dataclass
+class AulaSearchResult:
+    title: str
+    url: str
+    docentes: str = ""
+    fecha_inicio: str = ""
 
 
 def sanitize_filename(text: str, fallback: str = "archivo") -> str:
@@ -65,28 +75,63 @@ def sanitize_filename(text: str, fallback: str = "archivo") -> str:
     return cleaned or fallback
 
 
+def validate_course_url(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("La URL de la materia no es valida")
+    return url.strip()
+
+
+def has_login_redirect(url: str) -> bool:
+    lower = url.lower()
+    return "simplesaml" in lower or "login" in lower or "acceso" in lower
+
+
 def parse_netscape_cookie_file(content: str) -> str:
     cookies: list[str] = []
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-
-        parts = line.split("\t")
-        if len(parts) >= 7:
-            name = parts[5].strip()
-            value = parts[6].strip()
-            if name:
-                cookies.append(f"{name}={value}")
+    for _, _, _, name, value in iter_netscape_cookie_rows(content):
+        cookies.append(f"{name}={value}")
 
     return "; ".join(cookies)
 
 
-def load_netscape_cookies_to_session(session: requests.Session, content: str) -> int:
-    added = 0
+def is_netscape_cookie_text(content: str) -> bool:
+    if "Netscape HTTP Cookie File" in content:
+        return True
+
     for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
+            continue
+        if line.count("\t") >= 6:
+            return True
+    return False
+
+
+def parse_cookie_header_pairs(cookie_text: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for raw_piece in cookie_text.split(";"):
+        piece = raw_piece.strip()
+        if not piece or "=" not in piece:
+            continue
+        name, value = piece.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if name:
+            pairs.append((name, value))
+    return pairs
+
+
+def iter_netscape_cookie_rows(content: str):
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        # Netscape exports may prefix real cookie rows with '#HttpOnly_'.
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_") :]
+        elif line.startswith("#"):
             continue
 
         parts = line.split("\t")
@@ -94,21 +139,62 @@ def load_netscape_cookies_to_session(session: requests.Session, content: str) ->
             continue
 
         domain, _, path, secure_flag, _, name, value = parts[:7]
+        domain = domain.strip()
+        path = path.strip() or "/"
+        name = name.strip()
+        value = value.strip()
+        if not name:
+            continue
+
+        yield domain, path, secure_flag.upper() == "TRUE", name, value
+
+
+def load_netscape_cookies_to_session(session: requests.Session, content: str) -> int:
+    added = 0
+    for domain, path, secure, name, value in iter_netscape_cookie_rows(content):
         cookie = requests.cookies.create_cookie(
             name=name,
             value=value,
             domain=domain,
-            path=path or "/",
-            secure=(secure_flag.upper() == "TRUE"),
+            path=path,
+            secure=secure,
         )
         session.cookies.set_cookie(cookie)
         added += 1
     return added
 
 
+def extract_cookie_names(cookie_raw: str | None, cookie_file: str | None) -> set[str]:
+    names: set[str] = set()
+
+    if cookie_file:
+        content = Path(cookie_file).read_text(encoding="utf-8", errors="ignore")
+        if is_netscape_cookie_text(content):
+            for _, _, _, name, _ in iter_netscape_cookie_rows(content):
+                names.add(name)
+            return names
+
+        cookie_raw = content
+
+    if cookie_raw and cookie_raw.strip():
+        raw_content = cookie_raw.strip()
+        if is_netscape_cookie_text(raw_content):
+            for _, _, _, name, _ in iter_netscape_cookie_rows(raw_content):
+                names.add(name)
+            return names
+
+        for name, _ in parse_cookie_header_pairs(raw_content):
+            names.add(name)
+
+    return names
+
+
 def load_cookie_value(cookie_raw: str | None, cookie_file: str | None) -> str:
     if cookie_raw and cookie_raw.strip():
-        return cookie_raw.strip()
+        raw_content = cookie_raw.strip()
+        if is_netscape_cookie_text(raw_content):
+            return parse_netscape_cookie_file(raw_content).strip()
+        return raw_content
 
     if cookie_file:
         content = Path(cookie_file).read_text(encoding="utf-8", errors="ignore").strip()
@@ -125,22 +211,134 @@ def apply_session_cookies(
     cookie_raw: str | None,
     cookie_file: str | None,
 ) -> int:
+    def load_cookie_header_to_session(cookie_text: str) -> int:
+        added = 0
+        for name, value in parse_cookie_header_pairs(cookie_text):
+            if not name:
+                continue
+
+            domains = [".uvq.edu.ar"]
+            if name == "PHPSESSID":
+                domains = ["campus.uvq.edu.ar", ".uvq.edu.ar"]
+            elif name in {"MDL_SSP_SessID", "MDL_SSP_AuthToken", "MoodleSessionQoodle", "MOODLEID1_Qoodle"}:
+                domains = ["qoodle.uvq.edu.ar", ".uvq.edu.ar"]
+
+            for domain in domains:
+                cookie = requests.cookies.create_cookie(
+                    name=name,
+                    value=value,
+                    domain=domain,
+                    path="/",
+                )
+                session.cookies.set_cookie(cookie)
+                added += 1
+        return added
+
     if cookie_file:
         content = Path(cookie_file).read_text(encoding="utf-8", errors="ignore").strip()
-        if "Netscape HTTP Cookie File" in content or "\t" in content:
+        if is_netscape_cookie_text(content):
             session.headers.pop("Cookie", None)
             return load_netscape_cookies_to_session(session, content)
 
         if content:
-            session.headers["Cookie"] = content
-            return 1
+            session.headers.pop("Cookie", None)
+            return load_cookie_header_to_session(content)
         return 0
 
     if cookie_raw and cookie_raw.strip():
-        session.headers["Cookie"] = cookie_raw.strip()
-        return 1
+        raw_content = cookie_raw.strip()
+        session.headers.pop("Cookie", None)
+        if is_netscape_cookie_text(raw_content):
+            return load_netscape_cookies_to_session(session, raw_content)
+        return load_cookie_header_to_session(raw_content)
 
     return 0
+
+
+def validate_session_auth(
+    session: requests.Session,
+    url: str,
+    progress: ProgressCallback | None = None,
+) -> None:
+    if progress:
+        progress("Validando cookies y acceso al curso...")
+
+    response = session.get(url, allow_redirects=True, timeout=30, headers={"Referer": url})
+    if has_login_redirect(response.url):
+        raise ValueError(
+            "Las cookies no alcanzan para entrar al curso. "
+            "La sesion redirige a login SSO."
+        )
+
+    if response.status_code >= 400:
+        raise ValueError(f"No se pudo acceder al curso. HTTP {response.status_code}")
+
+
+def search_campus_aulas(
+    session: requests.Session,
+    query: str,
+    category: str = "all",
+    base_url: str = "https://campus.uvq.edu.ar",
+    progress: ProgressCallback | None = None,
+) -> list[AulaSearchResult]:
+    if progress:
+        progress("Obteniendo token de busqueda...")
+
+    buscador_url = f"{base_url.rstrip('/')}/mis_aulas/buscador"
+    response = session.get(buscador_url, timeout=30)
+    response.raise_for_status()
+
+    soup = BeautifulSoup(response.text, "html.parser")
+    token_input = soup.find("input", attrs={"name": "form_busqueda_aula[_token]"})
+    if not token_input or not token_input.get("value"):
+        raise ValueError("No se pudo obtener el token oculto del buscador de aulas")
+
+    payload = {
+        "form_busqueda_aula[categoria]": category,
+        "form_busqueda_aula[buscador]": query,
+        "form_busqueda_aula[buscar]": "",
+        "form_busqueda_aula[_token]": token_input["value"],
+    }
+
+    if progress:
+        progress("Consultando buscador de aulas...")
+
+    result_response = session.post(buscador_url, data=payload, timeout=30)
+    result_response.raise_for_status()
+
+    result_soup = BeautifulSoup(result_response.text, "html.parser")
+    results: list[AulaSearchResult] = []
+
+    for item in result_soup.select("div.list-group-item.item-lista-novedades"):
+        anchor = item.select_one("a.secciones-heading[href]")
+        if not anchor:
+            continue
+
+        title = anchor.get_text(" ", strip=True)
+        url = urljoin(base_url, anchor["href"].strip())
+        docente_node = item.select_one("p.secciones-texto.docente")
+        docentes = ""
+        fecha_inicio = ""
+        if docente_node:
+            doc_text = docente_node.get_text(" ", strip=True)
+            doc_text = doc_text.replace("Docentes:", "").strip()
+            if "Comenzó el" in doc_text:
+                docentes_part, _, fecha_part = doc_text.partition("Comenzó el")
+                docentes = docentes_part.strip(" -\n\t")
+                fecha_inicio = ("Comenzó el " + fecha_part).strip()
+            else:
+                docentes = doc_text
+
+        results.append(
+            AulaSearchResult(
+                title=title,
+                url=url,
+                docentes=docentes,
+                fecha_inicio=fecha_inicio,
+            )
+        )
+
+    return results
 
 
 def parse_headers_text(headers_text: str) -> dict[str, str]:
@@ -406,7 +604,44 @@ def build_rar(input_dir: Path, output_rar: Path, rar_path: str | None = None) ->
 
 def write_links_file(output_dir: Path, links: list[str]) -> Path:
     output_path = output_dir / "links-no-pdf.txt"
-    content = "\n".join(sorted(set(links))) + "\n"
+
+    def _domain_group(link: str) -> tuple[int, str]:
+        host = (urlparse(link).netloc or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+
+        if host in {"youtube.com", "m.youtube.com", "youtu.be"} or host.endswith(".youtube.com"):
+            return 0, host
+        if host == "drive.google.com" or host.endswith(".drive.google.com"):
+            return 1, host
+        if host == "docs.google.com" or host.endswith(".docs.google.com"):
+            return 1, host
+        if host == "uvq.edu.ar" or host.endswith(".uvq.edu.ar"):
+            return 2, host
+        return 3, host
+
+    unique_links = sorted(set(links), key=lambda item: (_domain_group(item), item.lower()))
+    grouped: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
+    for link in unique_links:
+        group_index, _ = _domain_group(link)
+        grouped[group_index].append(link)
+
+    sections = [
+        ("YouTube", grouped[0]),
+        ("Drive", grouped[1]),
+        ("UVQ", grouped[2]),
+        ("Otros", grouped[3]),
+    ]
+
+    lines: list[str] = []
+    for title, items in sections:
+        if not items:
+            continue
+        lines.append(f"[{title}]")
+        lines.extend(items)
+        lines.append("")
+
+    content = "\n".join(lines).strip() + "\n"
     output_path.write_text(content, encoding="utf-8")
     return output_path
 
@@ -419,24 +654,39 @@ def run_download(options: DownloadOptions, progress: ProgressCallback | None = N
     if not materia_name:
         raise ValueError("El nombre de la materia no puede estar vacio")
 
-    cookie_value = load_cookie_value(options.cookie_raw, options.cookie_file)
-    if not cookie_value:
-        raise ValueError("Faltan cookies. Debes pegar cookies o cargar un cookies.txt valido")
+    if options.url:
+        options.url = validate_course_url(options.url)
 
     custom_headers = load_custom_headers(options.headers_raw, options.headers_file)
 
     output_dir = Path(options.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    if progress:
-        progress("Iniciando sesion y obteniendo HTML del curso...")
+    if options.session is not None:
+        session = options.session
+        if custom_headers:
+            session.headers.update(custom_headers)
+    else:
+        cookie_value = load_cookie_value(options.cookie_raw, options.cookie_file)
+        if not cookie_value:
+            raise ValueError("Faltan cookies. Debes pegar cookies o cargar un cookies.txt valido")
 
-    session = build_session(cookie_value, custom_headers)
-    cookies_loaded = apply_session_cookies(session, options.cookie_raw, options.cookie_file)
-    if cookies_loaded <= 0:
-        raise ValueError("No se pudieron aplicar cookies validas a la sesion")
-    if progress and options.cookie_file:
-        progress(f"Cookies aplicadas desde archivo: {cookies_loaded}")
+        if progress:
+            progress("Iniciando sesion y obteniendo HTML del curso...")
+
+        session = build_session(cookie_value, custom_headers)
+        cookies_loaded = apply_session_cookies(session, options.cookie_raw, options.cookie_file)
+        if cookies_loaded <= 0:
+            raise ValueError("No se pudieron aplicar cookies validas a la sesion")
+        if progress and options.cookie_file:
+            progress(f"Cookies aplicadas desde archivo: {cookies_loaded}")
+
+    if progress and options.session is not None:
+        progress("Usando sesion autenticada compartida...")
+
+    if options.url:
+        validate_session_auth(session, options.url, progress=progress)
+
     course_html, source_html_name = fetch_course_html(
         session=session,
         url=options.url,
